@@ -1,34 +1,23 @@
+# =============================================================================
+# Runtime dependencies of the ML pipeline (local venv, ml-pipeline image and
+# the Airflow image all install this file -> same versions everywhere).
+#
+# Notes
+# - Python 3.10 is the reference version (same as Lab 1 and the Docker images).
+# - scikit-surprise 1.1.5 ships prebuilt wheels (1.1.3 needs a C compiler).
+# - Airflow is NOT listed here: it is installed only in the Airflow Docker image
+#   (docker/airflow.Dockerfile). Airflow does not run natively on Windows and
+#   pins SQLAlchemy < 2, so it must not share this file's resolver run.
+# =============================================================================
+
 # Core ML libraries
 pandas==2.1.3
 numpy==1.26.2
 scikit-learn==1.3.2
-scikit-surprise==1.1.3
+scikit-surprise==1.1.5
 
-# MLflow for experiment tracking
+# Experiment tracking & model registry
 mlflow==2.9.2
 
-# Airflow for orchestration
-apache-airflow==2.8.0
-
-# FastAPI (from Lab 1)
-fastapi==0.104.1
-uvicorn==0.24.0
-
-# Data validation
-pydantic==2.5.2
-
-# Visualization
+# Visualization (evaluation plots, experiment report charts)
 matplotlib==3.8.2
-seaborn==0.13.0
-
-# Utilities
-python-dotenv==1.0.0
-PyYAML==6.0.1
-click==8.1.7
-
-# Testing
-pytest==7.4.3
-pytest-cov==4.1.0
-
-# Database
-sqlalchemy==2.0.23

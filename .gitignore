@@ -19,8 +19,9 @@ build/
 *.swp
 *.swo
 
-# Testing
+# Testing / lint
 .pytest_cache/
+.ruff_cache/
 .coverage
 htmlcov/
 
@@ -39,17 +40,14 @@ webserver_config.py
 models/*.pkl
 !models/.gitkeep
 
-# Data
+# Data (downloaded by scripts/download_data.py / the pipeline itself)
 data/
-*.csv
 
-# Artifacts
+# Run artifacts (the copies that matter are stored in MLflow)
 artifacts/
-*.png
-*.jpg
 
-# Reports
-experiment_report.md
+# NOTE: reports/ (experiment report + charts) and docs/screenshots/ are
+# deliverables and MUST be committed -> *.png, *.md and *.json are not ignored.
 
 # Temporary
 /tmp/

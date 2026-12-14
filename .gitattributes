@@ -1,0 +1,9 @@
+# Text files: normalize to LF (scripts run inside Linux containers / CI)
+* text=auto eol=lf
+
+# Binary files: never apply line-ending conversion or diffs
+*.pkl binary
+*.zip binary
+*.png binary
+*.jpg binary
+*.db binary

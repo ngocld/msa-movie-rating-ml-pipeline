@@ -2,27 +2,38 @@
 Model Training Stage for ML Pipeline.
 
 This module handles:
-- Model initialization
-- Model training
-- MLflow experiment tracking
-
-TODO: Complete the functions marked with TODO.
+- MLflow setup (tracking URI, experiment, connection check)
+- Model initialization (validated model type and hyperparameters)
+- Model training with a fixed random seed (reproducible)
+- MLflow experiment tracking: parameters, tags, training time and artifacts
+  (pickled model + MLflow pyfunc model + configuration)
 """
 
 import logging
+import os
 import pickle
+import tempfile
+import time
+import urllib.error
+import urllib.request
 from pathlib import Path
-from typing import Any, Dict, Tuple, Optional
+from typing import Any, Dict, Optional, Tuple
 
 import mlflow
-from surprise import SVD, NMF, KNNBasic
+import pandas as pd
+from mlflow.models import infer_signature
+from surprise import NMF, SVD, BaselineOnly, KNNBaseline, KNNBasic
 
 from pipeline.config import (
-    MLFLOW_TRACKING_URI,
     MLFLOW_EXPERIMENT_NAME,
+    MLFLOW_TRACKING_URI,
     MODEL_CONFIGS,
     MODELS_DIR,
+    RANDOM_STATE,
 )
+from pipeline.exceptions import MLflowConnectionError, ModelTrainingError
+from pipeline.mlflow_model import SurpriseRatingModel
+from pipeline.utils import environment_info, flatten_params, set_global_seed, write_json
 
 # Setup logging
 logging.basicConfig(level=logging.INFO)
@@ -35,181 +46,342 @@ MODEL_CLASSES = {
     "svd": SVD,
     "nmf": NMF,
     "knn": KNNBasic,
+    "knn_baseline": KNNBaseline,
+    "baseline": BaselineOnly,
 }
 
+# Algorithms with a random initialisation -> they need an explicit random_state
+# to give identical results on every run.
+SEEDED_MODELS = {"svd", "nmf"}
+# Algorithms that print progress unless verbose=False
+VERBOSE_MODELS = {"knn", "knn_baseline", "baseline"}
 
-def setup_mlflow(
-    tracking_uri: str = MLFLOW_TRACKING_URI,
-    experiment_name: str = MLFLOW_EXPERIMENT_NAME
-) -> None:
-    """
-    Setup MLflow tracking.
-    
-    Args:
-        tracking_uri: MLflow tracking server URI
-        experiment_name: Name of the experiment
-    """
-    mlflow.set_tracking_uri(tracking_uri)
-    mlflow.set_experiment(experiment_name)
-    logger.info(f"MLflow configured: URI={tracking_uri}, Experiment={experiment_name}")
+# Artifact path of the MLflow model inside a run (used by the registry)
+MODEL_ARTIFACT_PATH = "model"
+PIPELINE_PACKAGE_DIR = Path(__file__).resolve().parent
 
 
 # =============================================================================
-# TODO 1: Implement train_model function
+# MLflow setup
+# =============================================================================
+def check_mlflow_connection(tracking_uri: str, retries: int = 3, timeout: float = 5.0) -> None:
+    """
+    Fail fast if a remote MLflow server is not reachable.
+
+    Without this check MLflow retries each request for about a minute and
+    then fails with a long stack trace in the middle of training.
+
+    Args:
+        tracking_uri: MLflow tracking URI (only http/https URIs are checked)
+        retries: Number of attempts
+        timeout: Timeout of one attempt in seconds
+
+    Raises:
+        MLflowConnectionError: The server did not answer
+    """
+    if not tracking_uri.startswith(("http://", "https://")):
+        return  # local file / sqlite store: nothing to check
+
+    url = tracking_uri.rstrip("/") + "/health"
+    last_error: Optional[Exception] = None
+    for attempt in range(1, retries + 1):
+        try:
+            with urllib.request.urlopen(url, timeout=timeout) as response:
+                if response.status == 200:
+                    return
+        except (urllib.error.URLError, OSError) as e:
+            last_error = e
+            logger.warning("MLflow not reachable at %s (attempt %d/%d): %s",
+                           tracking_uri, attempt, retries, e)
+            time.sleep(attempt)
+    raise MLflowConnectionError(
+        f"Cannot reach MLflow at {tracking_uri} ({last_error}). Start it with "
+        "`docker compose up -d mlflow` or `mlflow server --port 5000`, or set "
+        "MLFLOW_TRACKING_URI."
+    )
+
+
+def setup_mlflow(
+    tracking_uri: Optional[str] = None,
+    experiment_name: Optional[str] = None,
+    check_connection: bool = True,
+) -> str:
+    """
+    Setup MLflow tracking.
+
+    Args:
+        tracking_uri: MLflow tracking server URI. Default: the
+            ``MLFLOW_TRACKING_URI`` environment variable, read at call time
+            (so Airflow / Docker / tests can redirect tracking).
+        experiment_name: Name of the experiment (created if missing)
+        check_connection: Verify that a remote server is reachable first
+
+    Returns:
+        The experiment ID
+
+    Raises:
+        MLflowConnectionError: The tracking server is not reachable
+    """
+    tracking_uri = tracking_uri or os.getenv("MLFLOW_TRACKING_URI", MLFLOW_TRACKING_URI)
+    experiment_name = experiment_name or os.getenv(
+        "MLFLOW_EXPERIMENT_NAME", MLFLOW_EXPERIMENT_NAME
+    )
+    if check_connection:
+        check_mlflow_connection(tracking_uri)
+
+    mlflow.set_tracking_uri(tracking_uri)
+    experiment = mlflow.set_experiment(experiment_name)
+    logger.info(f"MLflow configured: URI={tracking_uri}, Experiment={experiment_name}")
+    return experiment.experiment_id
+
+
+# =============================================================================
+# Model creation
+# =============================================================================
+def get_model_class(model_type: str):
+    """
+    Get the model class for a given model type.
+
+    Args:
+        model_type: Type of model ('svd', 'nmf', 'knn', 'knn_baseline', 'baseline')
+
+    Returns:
+        Model class from Surprise library
+
+    Raises:
+        ValueError: If model_type is not supported
+    """
+    if model_type not in MODEL_CLASSES:
+        raise ValueError(f"Unknown model type: {model_type}. "
+                         f"Supported types: {list(MODEL_CLASSES.keys())}")
+    return MODEL_CLASSES[model_type]
+
+
+def resolve_params(model_type: str, model_params: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Complete user hyperparameters with the settings needed for reproducibility.
+
+    - ``random_state`` for algorithms with random initialisation
+    - ``verbose=False`` for algorithms that print progress
+
+    Args:
+        model_type: Type of model
+        model_params: Hyperparameters given by the caller
+
+    Returns:
+        New dict of the exact parameters passed to the model constructor
+    """
+    params = dict(model_params)
+    if model_type in SEEDED_MODELS:
+        params.setdefault("random_state", RANDOM_STATE)
+    if model_type in VERBOSE_MODELS:
+        params.setdefault("verbose", False)
+    return params
+
+
+def build_model(model_type: str, **model_params) -> Any:
+    """
+    Create an (untrained) Surprise model.
+
+    Args:
+        model_type: Type of model
+        **model_params: Hyperparameters
+
+    Returns:
+        Model instance
+
+    Raises:
+        ModelTrainingError: Unknown model type or invalid hyperparameters
+    """
+    try:
+        model_class = get_model_class(model_type)
+    except ValueError as e:
+        raise ModelTrainingError(str(e)) from e
+
+    params = resolve_params(model_type, model_params)
+    try:
+        return model_class(**params)
+    except TypeError as e:  # unexpected keyword argument, wrong type...
+        raise ModelTrainingError(
+            f"Invalid hyperparameters for '{model_type}': {params} ({e})"
+        ) from e
+
+
+# =============================================================================
+# Training
 # =============================================================================
 def train_model(
     trainset: Any,
     model_type: str = "svd",
     run_name: Optional[str] = None,
+    *,
+    extra_params: Optional[Dict[str, Any]] = None,
+    tags: Optional[Dict[str, str]] = None,
+    json_artifacts: Optional[Dict[str, Any]] = None,
+    log_mlflow_model: bool = True,
     **model_params
 ) -> Tuple[Any, str]:
     """
     Train a recommendation model and log to MLflow.
-    
-    TODO: Implement this function with the following requirements:
-    
-    1. Start an MLflow run (with optional run_name)
-    2. Log all model parameters to MLflow:
-       - model_type
-       - All hyperparameters from model_params
-    3. Initialize the model using MODEL_CLASSES[model_type]
-    4. Train the model using model.fit(trainset)
-    5. Save the model to a pickle file
-    6. Log the model file as an MLflow artifact
-    7. Return the trained model and the run_id
-    
+
+    Logged to the MLflow run:
+        - params: ``model_type``, every hyperparameter (nested dicts are
+          flattened, e.g. ``sim_options.name``), ``random_state`` and
+          ``extra_params`` (data hash, split settings...)
+        - tags: model type, trigger (manual / airflow), library versions
+        - metrics: ``train_time_sec``
+        - artifacts: ``model_pkl/`` (pickled Surprise model, same format as
+          Lab 1), ``model/`` (MLflow pyfunc model, used by the registry),
+          ``config/model_config.json`` and every ``json_artifacts`` entry
+
     Args:
         trainset: Surprise trainset object
-        model_type: Type of model ('svd', 'nmf', 'knn')
+        model_type: Type of model ('svd', 'nmf', 'knn', 'knn_baseline', 'baseline')
         run_name: Optional name for the MLflow run
+        extra_params: Additional run parameters (e.g. data fingerprint)
+        tags: Additional run tags
+        json_artifacts: {"folder/name.json": data} reports to store with the run
+        log_mlflow_model: Log the pyfunc model (needed for registration)
         **model_params: Model hyperparameters
-        
+
     Returns:
         Tuple of (trained_model, run_id)
-        
+
+    Raises:
+        ModelTrainingError: Invalid model type / hyperparameters or training failure
+
     Example:
         model, run_id = train_model(
-            trainset, 
+            trainset,
             model_type='svd',
             n_factors=100,
             n_epochs=20
         )
     """
-    # TODO: Implement this function
-    #
-    # Hints:
-    # 1. Use mlflow.start_run(run_name=run_name) to start a run
-    # 2. Use mlflow.log_param(key, value) to log parameters
-    # 3. Use mlflow.log_artifact(file_path) to log the model file
-    # 4. Use mlflow.active_run().info.run_id to get the run_id
-    #
-    # Example structure:
-    # with mlflow.start_run(run_name=run_name):
-    #     # Log parameters
-    #     mlflow.log_param("model_type", model_type)
-    #     for key, value in model_params.items():
-    #         mlflow.log_param(key, value)
-    #     
-    #     # Initialize model
-    #     model_class = MODEL_CLASSES[model_type]
-    #     model = model_class(**model_params)
-    #     
-    #     # Train model
-    #     logger.info(f"Training {model_type} model...")
-    #     model.fit(trainset)
-    #     
-    #     # Save and log model artifact
-    #     model_path = MODELS_DIR / f"model_{model_type}.pkl"
-    #     with open(model_path, "wb") as f:
-    #         pickle.dump(model, f)
-    #     mlflow.log_artifact(str(model_path))
-    #     
-    #     run_id = mlflow.active_run().info.run_id
-    #     logger.info(f"Training complete. Run ID: {run_id}")
-    #     
-    #     return model, run_id
-    
-    pass  # Remove this and implement the function
+    # Validate before opening a run, so a typo does not create a failed run
+    model = build_model(model_type, **model_params)
+    resolved_params = resolve_params(model_type, model_params)
+    resolved_params.pop("verbose", None)
+    set_global_seed(RANDOM_STATE)
+
+    run_tags = {
+        "model_type": model_type,
+        "pipeline_stage": "training",
+        "pipeline_trigger": os.getenv("PIPELINE_TRIGGER", "manual"),
+        **environment_info(),
+        **(tags or {}),
+    }
+
+    with mlflow.start_run(run_name=run_name) as run:
+        run_id = run.info.run_id
+        try:
+            # Log parameters
+            mlflow.set_tags(run_tags)
+            mlflow.log_param("model_type", model_type)
+            mlflow.log_params(flatten_params(resolved_params))
+            if extra_params:
+                mlflow.log_params(flatten_params(extra_params))
+
+            # Train model
+            logger.info(f"Training {model_type} model with {resolved_params}...")
+            start = time.perf_counter()
+            model.fit(trainset)
+            train_time = time.perf_counter() - start
+            mlflow.log_metric("train_time_sec", train_time)
+
+            # Save and log model artifacts
+            _log_model_artifacts(model, model_type, resolved_params, json_artifacts,
+                                 log_mlflow_model)
+        except Exception as e:
+            mlflow.set_tag("error", f"{type(e).__name__}: {e}"[:500])
+            logger.error(f"Training failed (run {run_id}): {e}")
+            raise ModelTrainingError(f"Training of '{model_type}' failed: {e}") from e
+
+        logger.info(f"Training complete in {train_time:.1f}s. Run ID: {run_id}")
+        return model, run_id
 
 
-# =============================================================================
-# TODO 2: Implement train_with_config function
-# =============================================================================
-def train_with_config(trainset: Any, config: Dict[str, Any]) -> Tuple[Any, str]:
+def _log_model_artifacts(
+    model: Any,
+    model_type: str,
+    params: Dict[str, Any],
+    json_artifacts: Optional[Dict[str, Any]],
+    log_mlflow_model: bool,
+) -> None:
+    """Save the trained model locally and log every artifact of the run."""
+    # Local copy of the latest model of each type (starter behaviour)
+    model_path = MODELS_DIR / f"model_{model_type}.pkl"
+    with open(model_path, "wb") as f:
+        pickle.dump(model, f)
+    mlflow.log_artifact(str(model_path), artifact_path="model_pkl")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        config_path = write_json({"model_type": model_type, **params},
+                                 Path(tmp) / "model_config.json")
+        mlflow.log_artifact(str(config_path), artifact_path="config")
+
+        for name, data in (json_artifacts or {}).items():
+            path = write_json(data, Path(tmp) / Path(name).name)
+            folder = str(Path(name).parent)
+            mlflow.log_artifact(str(path), artifact_path=None if folder == "." else folder)
+
+    if log_mlflow_model:
+        input_example = pd.DataFrame({"user_id": ["196", "186"], "item_id": ["242", "302"]})
+        preview = SurpriseRatingModel()  # only used to compute the output schema
+        preview.model = model
+        signature = infer_signature(input_example, preview.predict(None, input_example))
+        mlflow.pyfunc.log_model(
+            artifact_path=MODEL_ARTIFACT_PATH,
+            python_model=SurpriseRatingModel(),
+            artifacts={"surprise_model": str(model_path)},
+            code_path=[str(PIPELINE_PACKAGE_DIR)],
+            signature=signature,
+            input_example=input_example,
+            pip_requirements=[
+                "scikit-surprise==1.1.5",
+                "pandas==2.1.3",
+                "numpy==1.26.2",
+                f"mlflow=={mlflow.__version__}",
+            ],
+        )
+
+
+def train_with_config(trainset: Any, config: Dict[str, Any], **kwargs) -> Tuple[Any, str]:
     """
     Train model using a configuration dictionary.
-    
-    TODO: Implement this function that:
-    1. Extracts model_type from config
-    2. Passes remaining config items as model_params
-    3. Calls train_model() with the extracted parameters
-    
+
     Args:
         trainset: Surprise trainset object
         config: Configuration dictionary with model_type and hyperparameters
-        
+        **kwargs: Forwarded to :func:`train_model` (run_name, tags...)
+
     Returns:
         Tuple of (trained_model, run_id)
-        
+
+    Raises:
+        ModelTrainingError: ``model_type`` missing from the config
+
     Example:
         config = {"model_type": "svd", "n_factors": 100, "n_epochs": 20}
         model, run_id = train_with_config(trainset, config)
     """
-    # TODO: Implement this function
-    #
-    # Hints:
-    # 1. Make a copy of config to avoid modifying the original
-    # 2. Pop 'model_type' from the config
-    # 3. Pass remaining items to train_model
-    #
-    # config_copy = config.copy()
-    # model_type = config_copy.pop("model_type")
-    # return train_model(trainset, model_type=model_type, **config_copy)
-    
-    pass  # Remove this and implement the function
+    config_copy = dict(config)  # never modify the caller's dict
+    model_type = config_copy.pop("model_type", None)
+    if model_type is None:
+        raise ModelTrainingError(f"Config has no 'model_type': {config}")
+    return train_model(trainset, model_type=model_type, **kwargs, **config_copy)
 
 
 # =============================================================================
-# TODO 3: Implement get_model_class function (BONUS)
-# =============================================================================
-def get_model_class(model_type: str):
-    """
-    Get the model class for a given model type.
-    
-    TODO: Implement this function that:
-    1. Validates model_type is in MODEL_CLASSES
-    2. Returns the corresponding class
-    3. Raises ValueError for invalid model types
-    
-    Args:
-        model_type: Type of model ('svd', 'nmf', 'knn')
-        
-    Returns:
-        Model class from Surprise library
-        
-    Raises:
-        ValueError: If model_type is not supported
-    """
-    # TODO: Implement this function
-    #
-    # if model_type not in MODEL_CLASSES:
-    #     raise ValueError(f"Unknown model type: {model_type}. "
-    #                      f"Supported types: {list(MODEL_CLASSES.keys())}")
-    # return MODEL_CLASSES[model_type]
-    
-    pass  # Remove this and implement the function
-
-
-# =============================================================================
-# Helper functions (PROVIDED)
+# Helper functions
 # =============================================================================
 def get_default_params(model_type: str) -> Dict[str, Any]:
     """
     Get default parameters for a model type.
-    
+
     Args:
         model_type: Type of model
-        
+
     Returns:
         Dictionary of default parameters
     """
@@ -219,7 +391,7 @@ def get_default_params(model_type: str) -> Dict[str, Any]:
 def list_available_models() -> list:
     """
     List all available model types.
-    
+
     Returns:
         List of model type names
     """
@@ -231,25 +403,20 @@ def list_available_models() -> list:
 # =============================================================================
 if __name__ == "__main__":
     from pipeline.data_ingestion import load_and_split
-    
+
     print("Testing Training Module")
     print("=" * 50)
-    
-    # Setup MLflow
+
     setup_mlflow()
-    
-    # Load data
     trainset, testset, _ = load_and_split()
-    
-    # Test training (uncomment after implementing)
-    # model, run_id = train_model(
-    #     trainset,
-    #     model_type="svd",
-    #     run_name="test_run",
-    #     n_factors=50,
-    #     n_epochs=10
-    # )
-    # print(f"Model trained. Run ID: {run_id}")
-    
+
+    model, run_id = train_model(
+        trainset,
+        model_type="svd",
+        run_name="test_run",
+        n_factors=50,
+        n_epochs=10
+    )
+    print(f"Model trained. Run ID: {run_id}")
     print("\nAvailable models:", list_available_models())
     print("Default SVD params:", get_default_params("svd"))
