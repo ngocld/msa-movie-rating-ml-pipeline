@@ -8,6 +8,7 @@ from pipeline.data_ingestion import (
     find_new_data_files,
     load_ratings,
     split_data,
+    trainset_to_dataset,
 )
 from pipeline.exceptions import DataIngestionError, DataValidationError
 from pipeline.preprocessing import clean_ratings, get_interaction_matrix_stats, preprocess_data
@@ -62,6 +63,19 @@ class TestIngestion:
         _, test1 = split_data(data, 0.2, 42)
         _, test2 = split_data(data, 0.2, 42)
         assert test1 == test2
+
+    def test_cv_dataset_excludes_holdout(self, small_data):
+        """CV folds built from the train split never contain a hold-out rating."""
+        from surprise.model_selection import KFold
+
+        _, trainset, testset = small_data
+        cv_data = trainset_to_dataset(trainset)
+        train_pairs = {(r[0], r[1]) for r in cv_data.raw_ratings}
+        test_pairs = {(u, i) for u, i, _ in testset}
+        assert len(cv_data.raw_ratings) == trainset.n_ratings
+        assert train_pairs.isdisjoint(test_pairs)
+        for _, fold_test in KFold(n_splits=3, random_state=42, shuffle=True).split(cv_data):
+            assert {(u, i) for u, i, _ in fold_test}.isdisjoint(test_pairs)
 
     @pytest.mark.parametrize("test_size", [0, 1, 1.5])
     def test_split_rejects_invalid_test_size(self, ratings_df, test_size):

@@ -78,7 +78,7 @@ Pipeline stages (section 2.1 of the lab) and where they live:
 | **Modular structure (10%)** | One module per stage (table above); shared code in [utils.py](pipeline/utils.py) / [exceptions.py](pipeline/exceptions.py); the CLI ([run_pipeline.py](pipeline/run_pipeline.py)), the experiment runner and the DAG reuse the same functions |
 | **Reproducible execution (10%)** | [Section 10](#10-reproducibility): seeds, deterministic split/folds, pinned versions, data hash + library versions logged, Docker images; tested by `test_training_is_reproducible` |
 | **Error handling (8%)** | [Section 11](#11-error-handling): typed exceptions per stage, validation gate, MLflow connection check, failed runs marked `FAILED`, Airflow retries / fail-fast |
-| **Code quality (7%)** | Type hints, docstrings, logging, `ruff` lint clean, **74 tests**, 86% coverage, GitHub Actions CI |
+| **Code quality (7%)** | Type hints, docstrings, logging, `ruff` lint clean, **75 tests**, 86% coverage, GitHub Actions CI |
 | **MLflow setup (8%)** | [docker-compose.yml](docker-compose.yml): tracking server + SQLite backend + artifact proxy; `setup_mlflow()` with connection check |
 | **Parameters logged (5%)** | model type, every hyperparameter (flattened), `random_state`, data hash, split settings, CV folds |
 | **Metrics logged (5%)** | rmse, mae, mse, mape, coverage, within_0_5, within_1, mean_error, train/predict time, cv_rmse/mae mean/std + per fold |
@@ -219,6 +219,7 @@ python -m experiments.run_experiments --limit 3 --no-register   # smoke test
 - Grid: [pipeline/config.py](pipeline/config.py) `EXPERIMENT_CONFIGS` - baseline, 6 SVD, 3 NMF, 5 KNN
   (one hyperparameter changed at a time).
 - Same data hash, same 80/20 split and same 5 CV folds for every run → results are comparable.
+- CV runs on the **training split only** (`trainset_to_dataset`), so the hold-out test set is never seen during CV and the two estimates are independent.
 - Output: [reports/experiment_results.md](reports/experiment_results.md) (auto table),
   [reports/experiment_results.json](reports/experiment_results.json) (raw results),
   [reports/figures/](reports/figures/) (charts) and the analysed report
@@ -236,7 +237,7 @@ container and from Airflow all store their artifacts on the server. Data lives i
 
 | Type | Content |
 |---|---|
-| Parameters | `model_type`, all hyperparameters (`n_factors`, `lr_all`, `k`, `sim_options.name`, …), `random_state`, `data_hash`, `test_size`, `split_random_state`, `n_train_ratings`, `n_test_ratings`, `cv_folds` |
+| Parameters | `model_type`, all hyperparameters (`n_factors`, `lr_all`, `k`, `sim_options.name`, …), `random_state`, `data_hash`, `test_size`, `split_random_state`, `n_train_ratings`, `n_test_ratings`, `cv_folds`, `cv_scope` |
 | Metrics | `rmse`, `mae`, `mse`, `mape`, `coverage`, `within_0_5`, `within_1`, `mean_error`, `n_predictions`, `train_time_sec`, `predict_time_sec`, `cv_rmse_mean/std`, `cv_mae_mean/std`, `cv_fold_rmse` / `cv_fold_mae` (one step per fold) |
 | Artifacts | `model/` (MLflow pyfunc model + signature + input example + requirements), `model_pkl/` (Surprise pickle, Lab 1 format), `plots/prediction_distribution.png`, `plots/error_by_rating.png`, `evaluation/evaluation_report.txt`, `evaluation/metrics.json`, `config/model_config.json`, `data/validation_report.json`, `data/preprocessing_report.json` |
 | Tags | `model_type`, `model_family`, `pipeline_trigger` (manual / docker / airflow), Airflow run id, Python/Surprise/MLflow/NumPy versions, git commit (automatic) |
@@ -303,6 +304,7 @@ model is retrained, evaluated and promoted only if it passes the quality gate.
 | DAG run | What it shows | Result |
 |---|---|---|
 | `scheduled__2026-12-06` | weekly scheduled run with the production config | RMSE 0.9126 ≤ Production → `register_model` → **v2 Production**, v1 Archived |
+| `manual__2026-12-15T16:45:37` | manual retraining with default params | RMSE 0.9126 ≤ Production → **v3 Production / `champion`**, v2 Archived |
 | `manual__knn_user_cosine_demo` | Trigger w/ config: user-based KNN | RMSE 1.0194 ≥ threshold 1.0 → `skip_registration` |
 | `manual__new_data_week_01` | 300 new ratings in `data/new_ratings/` | 100,300 rows, new `data_hash`; RMSE 0.9132 > 0.9126 → not promoted |
 | `manual__bad_data_demo` | CSV with a missing rating and a rating of 9 | `validate_data` **failed immediately** (no retry); downstream `upstream_failed`, no model trained |
@@ -322,8 +324,8 @@ All images are in [docs/screenshots/](docs/screenshots/).
 | 04 | [Chart view (metrics across runs)](docs/screenshots/04_mlflow_chart_view.png) | 13 | [Graph: skip_registration branch](docs/screenshots/13_airflow_graph_skip_registration.png) |
 | 05 | [Best run details](docs/screenshots/05_mlflow_best_run_details.png) | 14 | [Graph: data validation failure](docs/screenshots/14_airflow_graph_validation_failed.png) |
 | 06 | [Run artifacts (model, model_pkl, plots …)](docs/screenshots/06_mlflow_run_artifacts.png) | 15 | [DAG details / run summary](docs/screenshots/15_airflow_dag_details.png) |
-| 07 | [Model Registry: v2 Production, v1 Archived](docs/screenshots/07_mlflow_model_registry.png) | 16 | [Trigger with config (Params)](docs/screenshots/16_airflow_trigger_with_config.png) |
-| 08 | [Model version 2 (tags, schema, source run)](docs/screenshots/08_mlflow_model_version_production.png) | | |
+| 07 | [Model Registry: v3 Production, v1-v2 Archived](docs/screenshots/07_mlflow_model_registry.png) | 16 | [Trigger with config (Params)](docs/screenshots/16_airflow_trigger_with_config.png) |
+| 08 | [Model version 3 (tags, schema, source run)](docs/screenshots/08_mlflow_model_version_production.png) | | |
 | 09 | [Runs logged by Airflow (`movie-rating-prediction`)](docs/screenshots/09_mlflow_airflow_triggered_runs.png) | | |
 
 ![MLflow runs sorted by RMSE](docs/screenshots/01_mlflow_runs_sorted_by_rmse.png)
@@ -361,7 +363,7 @@ All images are in [docs/screenshots/](docs/screenshots/).
 ## 12. Testing & CI
 
 ```bash
-pytest                       # 70 tests locally; the 4 DAG tests need Airflow (skipped here)
+pytest                       # 71 tests locally; the 4 DAG tests need Airflow (skipped here)
 pytest -m "not slow"         # skip the end-to-end test on real data
 pytest --cov=pipeline --cov=experiments   # coverage (86%)
 ruff check .                 # lint

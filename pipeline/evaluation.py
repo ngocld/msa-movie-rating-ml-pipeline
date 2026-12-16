@@ -184,7 +184,10 @@ def cross_validate_config(
     standard deviation over K folds show whether a difference is real.
 
     Args:
-        data: Full Surprise Dataset (not a trainset)
+        data: Surprise Dataset to split into folds (not a Trainset). For model
+            selection pass only the training split
+            (``data_ingestion.trainset_to_dataset``) so the hold-out test set
+            stays unseen.
         model_type: Type of model
         model_params: Hyperparameters
         n_folds: Number of folds (>= 2)

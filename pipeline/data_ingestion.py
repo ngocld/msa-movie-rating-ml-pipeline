@@ -267,6 +267,31 @@ def split_data(
     return trainset, testset
 
 
+def trainset_to_dataset(trainset: Any, rating_scale: Tuple[float, float] = RATING_SCALE) -> Any:
+    """
+    Turn a Surprise ``Trainset`` back into a ``Dataset`` (raw ids kept).
+
+    Used for cross-validation during model selection: the folds are built
+    from the training split only, so the hold-out test set is never seen
+    while comparing configurations and stays an unbiased final check.
+    (Splitting the *full* dataset with the same seed would make one CV fold
+    identical to the hold-out test set.)
+
+    Args:
+        trainset: Surprise Trainset (e.g. from :func:`split_data`)
+        rating_scale: Rating scale of the data
+
+    Returns:
+        Surprise Dataset containing exactly the training ratings
+    """
+    df = pd.DataFrame(
+        [(trainset.to_raw_uid(u), trainset.to_raw_iid(i), r)
+         for u, i, r in trainset.all_ratings()],
+        columns=["user_id", "item_id", "rating"],
+    )
+    return build_dataset(df, rating_scale)
+
+
 def get_data_stats(data: Any) -> dict:
     """
     Get basic statistics about the dataset.

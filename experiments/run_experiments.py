@@ -8,7 +8,9 @@ registers the best model in the MLflow Model Registry.
 
 Every experiment uses the same data (same fingerprint), the same train/test
 split and the same CV folds, so the results are directly comparable and the
-whole study is reproducible.
+whole study is reproducible. Cross-validation runs on the training split only:
+the hold-out test set is never used inside CV, so CV and hold-out are two
+independent estimates.
 
 Usage:
     python -m experiments.run_experiments
@@ -40,7 +42,12 @@ from pipeline.config import (  # noqa: E402
     REPORTS_DIR,
     TEST_SIZE,
 )
-from pipeline.data_ingestion import build_dataset, load_ratings, split_data  # noqa: E402
+from pipeline.data_ingestion import (  # noqa: E402
+    build_dataset,
+    load_ratings,
+    split_data,
+    trainset_to_dataset,
+)
 from pipeline.evaluation import cross_validate_config, evaluate_model  # noqa: E402
 from pipeline.exceptions import PipelineError  # noqa: E402
 from pipeline.preprocessing import clean_ratings  # noqa: E402
@@ -196,12 +203,16 @@ def run_all_experiments(
     clean_df, _ = clean_ratings(raw_df)
     data = build_dataset(clean_df)
     trainset, testset = split_data(data, TEST_SIZE, RANDOM_STATE)
+    # CV folds come from the training split only -> the hold-out test set is
+    # never seen during model comparison (independent final check).
+    cv_data = trainset_to_dataset(trainset) if cv_folds and cv_folds >= 2 else None
     extra_params = {
         "data_hash": data_meta["data_hash"],
         "test_size": TEST_SIZE,
         "split_random_state": RANDOM_STATE,
         "n_train_ratings": trainset.n_ratings,
         "n_test_ratings": len(testset),
+        "cv_scope": "train_split",
     }
 
     results = []
@@ -210,7 +221,7 @@ def run_all_experiments(
         try:
             result = run_single_experiment(
                 trainset, testset, config, experiment_name,
-                data=data, cv_folds=cv_folds, extra_params=extra_params,
+                data=cv_data, cv_folds=cv_folds, extra_params=extra_params,
             )
             results.append(result)
             logger.info(f"  RMSE: {result['metrics']['rmse']:.4f}")
@@ -402,7 +413,8 @@ def generate_experiment_report(
                       f"ratings (test_size={TEST_SIZE}, random_state={RANDOM_STATE})")
     if has_cv:
         report.append("- Cross-validation: "
-                      f"{len(ranked[0].get('cv_rmse_folds', []))}-fold, same folds for every run")
+                      f"{len(ranked[0].get('cv_rmse_folds', []))}-fold on the training split "
+                      "only (hold-out never used), same folds for every run")
     report.append("")
 
     # Results table
