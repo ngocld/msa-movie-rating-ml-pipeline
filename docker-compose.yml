@@ -105,6 +105,10 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+    # No `|| true` after `users create`: if the user already exists Airflow
+    # prints "already exist in the db" and exits 0, so only real errors
+    # (bad DB connection, invalid role...) fail the init, and then the
+    # webserver and scheduler, which wait for it to succeed, do not start.
     command:
       - bash
       - -c
@@ -114,7 +118,7 @@ services:
           --username "${AIRFLOW_ADMIN_USER:-admin}" \
           --password "${AIRFLOW_ADMIN_PASSWORD:-admin}" \
           --firstname Admin --lastname User --role Admin \
-          --email admin@example.com || true
+          --email admin@example.com
     restart: "no"
 
   # ===========================================================================
