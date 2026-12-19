@@ -9,6 +9,7 @@ from pipeline.evaluation import (
     calculate_additional_metrics,
     cross_validate_config,
     evaluate_model,
+    evaluate_train_fit,
 )
 from pipeline.exceptions import (
     MLflowConnectionError,
@@ -16,6 +17,7 @@ from pipeline.exceptions import (
     ModelTrainingError,
 )
 from pipeline.training import (
+    allowed_params,
     build_model,
     check_mlflow_connection,
     get_model_class,
@@ -23,6 +25,7 @@ from pipeline.training import (
     setup_mlflow,
     train_model,
     train_with_config,
+    validate_hyperparameters,
 )
 
 
@@ -41,8 +44,44 @@ class TestModelCreation:
             get_model_class("xgboost")
 
     def test_invalid_hyperparameter_raises(self):
-        with pytest.raises(ModelTrainingError, match="Invalid hyperparameters"):
+        with pytest.raises(ModelTrainingError, match="Unknown hyperparameter"):
             build_model("svd", not_a_param=1)
+
+    @pytest.mark.parametrize("model_type, params, bad", [
+        ("svd", {"n_factor": 10}, "n_factor"),             # typo in a top-level name
+        ("knn", {"kk": 20}, "kk"),                         # KNN would silently ignore it
+        ("knn", {"sim_options": {"nme": "cosine"}}, "nme"),  # Surprise ignores unknown keys
+        ("knn_baseline", {"bsl_options": {"methd": "als"}}, "methd"),
+    ])
+    def test_hyperparameter_typos_are_rejected(self, model_type, params, bad):
+        with pytest.raises(ModelTrainingError, match=bad):
+            validate_hyperparameters(model_type, params)
+
+    def test_valid_hyperparameters_pass(self):
+        validate_hyperparameters("knn_baseline", {
+            "k": 40, "sim_options": {"name": "pearson_baseline", "user_based": False},
+            "bsl_options": {"method": "als", "n_epochs": 10}})
+        assert "k" in allowed_params("knn") and "kwargs" not in allowed_params("knn")
+
+    def test_option_dict_must_be_a_dict(self):
+        with pytest.raises(ModelTrainingError, match="must be a dict"):
+            validate_hyperparameters("knn", {"sim_options": "cosine"})
+
+    def test_experiment_and_default_configs_are_valid(self):
+        from pipeline.config import EXPERIMENT_CONFIGS, MODEL_CONFIGS, PRODUCTION_MODEL_CONFIG
+
+        configs = [*EXPERIMENT_CONFIGS, PRODUCTION_MODEL_CONFIG,
+                   *({"model_type": t, **p} for t, p in MODEL_CONFIGS.items())]
+        for config in configs:
+            params = {k: v for k, v in config.items() if k != "model_type"}
+            validate_hyperparameters(config["model_type"], params)
+
+    def test_typo_creates_no_mlflow_run(self, small_data):
+        _, trainset, _ = small_data
+        with pytest.raises(ModelTrainingError):
+            train_model(trainset, "knn", kk=5)
+        exp = mlflow.get_experiment_by_name("test-experiment")
+        assert exp is None or not MlflowClient().search_runs([exp.experiment_id])
 
     def test_list_models(self):
         assert {"svd", "nmf", "knn"} <= set(list_available_models())
@@ -165,6 +204,40 @@ class TestEvaluation:
         assert m["coverage"] == 0.5
         assert m["within_0_5"] == 0.5
         assert m["mape"] == pytest.approx((0.5 / 4 + 1 / 2) / 2 * 100)
+
+    def test_train_fit_detects_overfitting(self, small_data):
+        _, trainset, testset = small_data
+        weak = build_model("svd", n_factors=50, n_epochs=200, lr_all=0.02, reg_all=0.0)
+        weak.fit(trainset)
+        strong = build_model("svd", n_factors=50, n_epochs=200, lr_all=0.02, reg_all=0.5)
+        strong.fit(trainset)
+
+        fits = {}
+        for name, model in (("weak", weak), ("strong", strong)):
+            test_rmse = evaluate_model(model, testset, None, log_to_mlflow=False)["rmse"]
+            fits[name] = evaluate_train_fit(model, trainset, test_rmse)
+            assert fits[name]["generalization_gap"] == pytest.approx(
+                test_rmse - fits[name]["train_rmse"])
+
+        # No regularization: the training ratings are almost memorised -> bigger gap
+        assert fits["weak"]["train_rmse"] < fits["strong"]["train_rmse"]
+        assert fits["weak"]["generalization_gap"] > fits["strong"]["generalization_gap"]
+
+    def test_train_fit_logs_to_run(self, small_data):
+        _, trainset, testset = small_data
+        model, run_id = train_model(trainset, "baseline")
+        fit = evaluate_train_fit(model, trainset, test_rmse=1.0, run_id=run_id)
+
+        logged = MlflowClient().get_run(run_id).data.metrics
+        assert logged["train_rmse"] == pytest.approx(fit["train_rmse"])
+        assert logged["generalization_gap"] == pytest.approx(1.0 - fit["train_rmse"])
+        # Without a test RMSE there is no gap
+        assert set(evaluate_train_fit(model, trainset)) == {"train_rmse"}
+
+    def test_train_fit_wraps_errors(self, small_data):
+        _, trainset, _ = small_data
+        with pytest.raises(ModelEvaluationError, match="training set"):
+            evaluate_train_fit(object(), trainset)
 
     def test_cross_validation_is_reproducible(self, small_data):
         data, _, _ = small_data

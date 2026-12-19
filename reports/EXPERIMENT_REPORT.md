@@ -33,6 +33,9 @@ What every run logs to MLflow:
   - error profile: `within_0_5`, `within_1`, `mean_error` (bias), `coverage`
   - cost: `train_time_sec`, `predict_time_sec`
   - cross-validation: `cv_rmse_mean/std`, `cv_mae_mean/std`, and per-fold `cv_fold_rmse` logged as step metrics
+  - fit diagnosis: `train_rmse` (RMSE on the 80,000 training ratings themselves) and `generalization_gap` (hold-out RMSE − train RMSE).
+    A large gap means overfitting; a high train RMSE means underfitting.
+    These two metrics were added after the sweep: for the 15 runs they were recomputed from each run's logged model on the same split (tag `train_fit_source`), after checking that every reloaded model reproduces its logged hold-out RMSE exactly. New sweeps log them directly.
 - **Artifacts:**
   - `model/` (pyfunc, with signature and input example) and `model_pkl/` (the raw Surprise model)
   - `config/model_config.json`, `data/` (data stats and the validation report)
@@ -80,19 +83,25 @@ Notes:
 
 ### 3.1 SVD: regularization is the lever that matters
 
-The six SVD runs form a controlled sweep around the Lab 1 default (`100 / 20 / 0.005 / 0.02`, RMSE 0.9352):
+The six SVD runs form a controlled sweep around the Lab 1 default (`100 / 20 / 0.005 / 0.02`: hold-out RMSE 0.9352, train RMSE 0.6821, gap +0.2531):
 
-| Change from the Lab 1 default | RMSE | Δ vs default | Reading |
-|---|---:|---:|---|
-| `n_factors` 100 → 50 | 0.9348 | −0.0004 | Within noise (CV std ≈ 0.005-0.006). Half the factors cost nothing. |
-| `n_epochs` 20 → 50 | 0.9667 | **+0.0315** | With weak regularization, more epochs **overfit**. Worse than the baseline. |
-| `n_factors` 150, `n_epochs` 30, `lr` 0.01 | 0.9596 | +0.0244 | More capacity and a faster learning rate with the same `reg=0.02` also overfit. |
-| `reg_all` 0.02 → 0.05 | 0.9296 | −0.0056 | Stronger regularization alone gives a clear gain. |
-| `reg_all` 0.1, `n_epochs` 30, `lr` 0.01 | **0.9126** | **−0.0226** | Strong regularization lets the model train longer and faster without overfitting. **Best overall.** |
+| Change from the Lab 1 default | RMSE | Δ vs default | Train RMSE | Gap | Reading |
+|---|---:|---:|---:|---:|---|
+| `n_factors` 100 → 50 | 0.9348 | −0.0004 | 0.7754 | +0.1593 | Within noise (CV std ≈ 0.005-0.006). Half the factors cost nothing and fit the training data less tightly. |
+| `n_epochs` 20 → 50 | 0.9667 | **+0.0315** | 0.3538 | **+0.6129** | With weak regularization, more epochs **overfit**: training error halves while hold-out error rises. Worse than the baseline. |
+| `n_factors` 150, `n_epochs` 30, `lr` 0.01 | 0.9596 | +0.0244 | 0.2453 | **+0.7143** | More capacity and a faster learning rate with the same `reg=0.02` overfit the most: the model nearly memorises the training ratings. |
+| `reg_all` 0.02 → 0.05 | 0.9296 | −0.0056 | 0.7737 | +0.1559 | Stronger regularization alone gives a clear gain. |
+| `reg_all` 0.1, `n_epochs` 30, `lr` 0.01 | **0.9126** | **−0.0226** | 0.7282 | +0.1844 | Strong regularization lets the model train longer and faster without overfitting. **Best overall.** |
 
 Conclusion: on 100K ratings, a 100-factor model has far more parameters than the data can pin down.
 Every run that added capacity or training time *without* raising `reg_all` got worse, and every run that raised `reg_all` got better.
 The number of factors matters much less than the amount of regularization.
+
+The train RMSE confirms this diagnosis directly instead of inferring it from the hold-out error alone.
+The two runs that got worse pushed the training error down to 0.25-0.35, a gap of 0.61-0.71: they learned the noise of the training ratings.
+The regularized runs keep the training error at 0.73-0.77 and the gap at 0.16-0.18.
+The smallest gap is not the goal in itself: `reg_all=0.05` has a slightly smaller gap (0.156) than the winner (0.184), but the winner is better on both training and hold-out data.
+The gap is a diagnostic; the hold-out and CV RMSE decide.
 
 ### 3.2 KNN: item-based with baselines is strong but expensive
 
@@ -106,17 +115,37 @@ The number of factors matters much less than the amount of regularization.
   - It first removes user and item biases, then applies neighbourhood corrections to the residuals.
   - It is about 17× slower at prediction than SVD (1.90 s vs 0.11 s for 20K predictions).
   - It must keep a 1,682 × 1,682 item-similarity matrix in memory, and that grows quadratically with the catalogue.
+- **Train RMSE is not comparable for KNN.** When a KNN model predicts a training rating, that rating itself is among the neighbours' ratings, so its train RMSE is optimistic by construction (0.42 for KNNBaseline).
+  Its gaps (+0.12 to +0.49) should only be compared within the KNN family, not with SVD.
 
-### 3.3 NMF: degrades as factors grow
+### 3.3 NMF: degrades as factors grow, and it underfits rather than overfits
 
 NMF with 15 factors (0.9594) is already slightly worse than the baseline.
 With 50 and 100 factors it gets much worse (1.029, 1.102) and develops a large **positive bias** (+0.40, +0.58).
-The non-negativity constraint and Surprise's default regularization for NMF are not enough to stop overfitting at high rank, so NMF is not competitive on this dataset.
+
+An earlier version of this report blamed overfitting at high rank. The train RMSE shows the opposite:
+
+| NMF factors | Train RMSE | Hold-out RMSE | Gap |
+|---:|---:|---:|---:|
+| 15 | 0.7943 | 0.9594 | +0.1651 |
+| 50 | 0.8315 | 1.0294 | +0.1979 |
+| 100 | **0.9237** | **1.1017** | +0.1780 |
+
+With more factors NMF gets worse **on the training data too**, and the gap stays about the same.
+An overfitting model would fit its training data better, not worse, so this is **underfitting**: an optimisation problem, not too much capacity.
+Likely causes:
+
+- NMF here has no user/item bias terms (`biased=False`, the Surprise default) and only non-negative factors, so it cannot express "this user rates everything low". That also explains the positive bias.
+- 50 epochs of multiplicative updates are not enough to fit 100 factors.
+
+NMF is therefore not competitive on this dataset as configured. `biased=True` and more epochs would be the first things to try (see §5).
 
 ### 3.4 The baseline is a strong reference
 
 `BaselineOnly` reaches 0.9442 in 0.06 s.
 Only 5 of 14 models beat it.
+Its train RMSE is 0.9232, a gap of only +0.021: with just a global mean and one bias per user and per movie, it is too simple to overfit, and its limit is underfitting.
+The latent-factor and neighbourhood models beat it precisely because they can fit more of the training signal.
 Any model that does not beat it is not worth deploying, so we kept it in every comparison and plot.
 
 ### 3.5 Is the winner really better? (statistical check)
@@ -203,6 +232,7 @@ Screenshots of all of the above are in [../docs/screenshots/](../docs/screenshot
 - **Single dataset, random split.** A time-based split (train on the past, test on the future) would be closer to production. Cold-start users and items are not evaluated separately.
 - **Model selection used the hold-out set.** The configuration was picked by hold-out RMSE among 15 candidates, which makes the reported 0.9126 slightly optimistic. The independent CV ranking agrees (Spearman 0.986, same winner), so the choice itself is robust. A stricter protocol would select on CV only and touch the hold-out set once.
 - **Hand-picked grid.** The sweep was designed manually to isolate effects. A Bayesian search (e.g. Optuna logging to MLflow) around `reg_all ∈ [0.05, 0.2]` and `n_epochs ∈ [20, 60]` would probably find a slightly better point.
+- **NMF was not tuned fairly.** It underfits (§3.3); `biased=True` and more epochs should be tried before ruling it out.
 - **Rating-prediction metrics only.** RMSE/MAE do not measure recommendation quality. Precision@k / NDCG@k should be added if the API is used for ranking.
 - **Timing** comes from a single run on one machine, so treat it as relative.
 - **Extreme ratings** are under-predicted (§3.7). Calibration or a separate dislike classifier could help if that matters for the product.

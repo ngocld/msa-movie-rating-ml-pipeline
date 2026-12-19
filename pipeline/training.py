@@ -3,12 +3,14 @@ Model Training Stage for ML Pipeline.
 
 This module handles:
 - MLflow setup (tracking URI, experiment, connection check)
-- Model initialization (validated model type and hyperparameters)
+- Model initialization (validated model type and hyperparameter names:
+  a typo raises instead of being silently ignored)
 - Model training with a fixed random seed (reproducible)
 - MLflow experiment tracking: parameters, tags, training time and artifacts
   (pickled model + MLflow pyfunc model + configuration)
 """
 
+import inspect
 import logging
 import os
 import pickle
@@ -17,7 +19,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Set, Tuple
 
 import mlflow
 import pandas as pd
@@ -55,6 +57,15 @@ MODEL_CLASSES = {
 SEEDED_MODELS = {"svd", "nmf"}
 # Algorithms that print progress unless verbose=False
 VERBOSE_MODELS = {"knn", "knn_baseline", "baseline"}
+
+# Allowed keys of the nested option dicts. Surprise silently ignores unknown
+# keys there (and KNNBasic / KNNBaseline also accept **kwargs and ignore
+# unknown hyperparameters), so a typo such as {"sim_options": {"nme": ...}}
+# or "kk=20" would train a different model than intended without any error.
+NESTED_OPTION_KEYS = {
+    "sim_options": {"name", "user_based", "min_support", "shrinkage"},
+    "bsl_options": {"method", "n_epochs", "reg", "reg_u", "reg_i", "learning_rate"},
+}
 
 # Artifact path of the MLflow model inside a run (used by the registry)
 MODEL_ARTIFACT_PATH = "model"
@@ -157,6 +168,72 @@ def get_model_class(model_type: str):
     return MODEL_CLASSES[model_type]
 
 
+def allowed_params(model_type: str) -> Set[str]:
+    """
+    Hyperparameter names accepted by a model type.
+
+    Taken from the constructor signature of the Surprise class, without
+    ``self`` and without ``**kwargs`` (KNN classes accept any keyword and
+    ignore the unknown ones, so ``**kwargs`` must not count as "allowed").
+
+    Args:
+        model_type: Type of model
+
+    Returns:
+        Set of parameter names
+
+    Raises:
+        ValueError: If model_type is not supported
+    """
+    signature = inspect.signature(get_model_class(model_type).__init__)
+    return {
+        name for name, p in signature.parameters.items()
+        if name != "self" and p.kind not in (p.VAR_KEYWORD, p.VAR_POSITIONAL)
+    }
+
+
+def validate_hyperparameters(model_type: str, model_params: Dict[str, Any]) -> None:
+    """
+    Reject hyperparameter names the model does not know (typos).
+
+    Checks the top-level names against :func:`allowed_params` and the keys of
+    ``sim_options`` / ``bsl_options`` against :data:`NESTED_OPTION_KEYS`.
+    Runs before any MLflow run is opened, so a typo fails fast and leaves no
+    half-finished run behind.
+
+    Args:
+        model_type: Type of model
+        model_params: Hyperparameters given by the caller
+
+    Raises:
+        ModelTrainingError: Unknown model type, unknown hyperparameter or
+            unknown key in a nested option dict
+    """
+    try:
+        allowed = allowed_params(model_type)
+    except ValueError as e:
+        raise ModelTrainingError(str(e)) from e
+
+    unknown = sorted(set(model_params) - allowed)
+    if unknown:
+        raise ModelTrainingError(
+            f"Unknown hyperparameter(s) for '{model_type}': {unknown}. "
+            f"Allowed: {sorted(allowed)}"
+        )
+    for option, keys in NESTED_OPTION_KEYS.items():
+        value = model_params.get(option)
+        if value is None:
+            continue
+        if not isinstance(value, dict):
+            raise ModelTrainingError(f"'{option}' must be a dict, got {type(value).__name__}")
+        unknown_keys = sorted(set(value) - keys)
+        if unknown_keys:
+            raise ModelTrainingError(
+                f"Unknown key(s) in {option} for '{model_type}': {unknown_keys}. "
+                f"Allowed: {sorted(keys)}"
+            )
+
+
 def resolve_params(model_type: str, model_params: Dict[str, Any]) -> Dict[str, Any]:
     """
     Complete user hyperparameters with the settings needed for reproducibility.
@@ -198,6 +275,7 @@ def build_model(model_type: str, **model_params) -> Any:
     except ValueError as e:
         raise ModelTrainingError(str(e)) from e
 
+    validate_hyperparameters(model_type, model_params)
     params = resolve_params(model_type, model_params)
     try:
         return model_class(**params)

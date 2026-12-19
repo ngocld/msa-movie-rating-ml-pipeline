@@ -31,8 +31,9 @@ Airflow DAG ([dags/ml_training_dag.py](dags/ml_training_dag.py)) ·
 10. [Reproducibility](#10-reproducibility)
 11. [Error handling](#11-error-handling)
 12. [Testing & CI](#12-testing--ci)
-13. [Troubleshooting](#13-troubleshooting)
-14. [Team & work split](#14-team--work-split)
+13. [Fixes to the starter code](#13-fixes-to-the-starter-code)
+14. [Troubleshooting](#14-troubleshooting)
+15. [Team & work split](#15-team--work-split)
 
 ---
 
@@ -77,11 +78,11 @@ Pipeline stages (section 2.1 of the lab) and where they live:
 |---|---|
 | **Modular structure (10%)** | One module per stage (table above); shared code in [utils.py](pipeline/utils.py) / [exceptions.py](pipeline/exceptions.py); the CLI ([run_pipeline.py](pipeline/run_pipeline.py)), the experiment runner and the DAG reuse the same functions |
 | **Reproducible execution (10%)** | [Section 10](#10-reproducibility): seeds, deterministic split/folds, pinned versions, data hash + library versions logged, Docker images; tested by `test_training_is_reproducible` |
-| **Error handling (8%)** | [Section 11](#11-error-handling): typed exceptions per stage, validation gate, MLflow connection check, failed runs marked `FAILED`, Airflow retries / fail-fast |
-| **Code quality (7%)** | Type hints, docstrings, logging, `ruff` lint clean, **75 tests**, 86% coverage, GitHub Actions CI |
+| **Error handling (8%)** | [Section 11](#11-error-handling): typed exceptions per stage, validation gate, hyperparameter-name check, MLflow connection check, failed runs marked `FAILED`, Airflow retries / fail-fast; [Section 13](#13-fixes-to-the-starter-code): problems found in the starter and their fixes |
+| **Code quality (7%)** | Type hints, docstrings, logging, `ruff` lint clean, **86 tests**, 86% coverage, GitHub Actions CI |
 | **MLflow setup (8%)** | [docker-compose.yml](docker-compose.yml): tracking server + SQLite backend + artifact proxy; `setup_mlflow()` with connection check |
 | **Parameters logged (5%)** | model type, every hyperparameter (flattened), `random_state`, data hash, split settings, CV folds |
-| **Metrics logged (5%)** | rmse, mae, mse, mape, coverage, within_0_5, within_1, mean_error, train/predict time, cv_rmse/mae mean/std + per fold |
+| **Metrics logged (5%)** | rmse, mae, mse, mape, coverage, within_0_5, within_1, mean_error, train/predict time, cv_rmse/mae mean/std + per fold, train_rmse + generalization_gap (overfitting diagnosis) |
 | **Artifacts logged (4%)** | MLflow pyfunc model, pickled model, 2 plots, evaluation report, config, data validation & preprocessing reports |
 | **Model registry (3%)** | `movie-rating-model`: versions, `Production`/`Archived` stages, `champion` alias, description & tags |
 | **DAG structure (8%)** | 9 tasks, branch + quality gate, [dags/ml_training_dag.py](dags/ml_training_dag.py) |
@@ -238,7 +239,7 @@ container and from Airflow all store their artifacts on the server. Data lives i
 | Type | Content |
 |---|---|
 | Parameters | `model_type`, all hyperparameters (`n_factors`, `lr_all`, `k`, `sim_options.name`, …), `random_state`, `data_hash`, `test_size`, `split_random_state`, `n_train_ratings`, `n_test_ratings`, `cv_folds`, `cv_scope` |
-| Metrics | `rmse`, `mae`, `mse`, `mape`, `coverage`, `within_0_5`, `within_1`, `mean_error`, `n_predictions`, `train_time_sec`, `predict_time_sec`, `cv_rmse_mean/std`, `cv_mae_mean/std`, `cv_fold_rmse` / `cv_fold_mae` (one step per fold) |
+| Metrics | `rmse`, `mae`, `mse`, `mape`, `coverage`, `within_0_5`, `within_1`, `mean_error`, `n_predictions`, `train_time_sec`, `predict_time_sec`, `cv_rmse_mean/std`, `cv_mae_mean/std`, `cv_fold_rmse` / `cv_fold_mae` (one step per fold); for tuning runs also `train_rmse` and `generalization_gap` (hold-out − train RMSE: over- vs underfitting) |
 | Artifacts | `model/` (MLflow pyfunc model + signature + input example + requirements), `model_pkl/` (Surprise pickle, Lab 1 format), `plots/prediction_distribution.png`, `plots/error_by_rating.png`, `evaluation/evaluation_report.txt`, `evaluation/metrics.json`, `config/model_config.json`, `data/validation_report.json`, `data/preprocessing_report.json` |
 | Tags | `model_type`, `model_family`, `pipeline_trigger` (manual / docker / airflow), Airflow run id, Python/Surprise/MLflow/NumPy versions, git commit (automatic) |
 
@@ -350,7 +351,7 @@ All images are in [docs/screenshots/](docs/screenshots/).
 | Dataset missing | downloaded once; if download fails/disabled → `DataIngestionError` with a fix hint |
 | Bad data (missing columns, nulls, rating out of range, too few rows) | `DataValidationError`; pipeline / DAG stops before training (Airflow: no retry) |
 | Duplicate ratings | warning + cleaning keeps the latest rating |
-| Unknown model type / invalid hyperparameter | `ModelTrainingError` **before** an MLflow run is created |
+| Unknown model type / invalid hyperparameter, including a typo in a name (`n_factor`, `kk`) or in a `sim_options` / `bsl_options` key that Surprise would silently ignore | `ModelTrainingError` **before** an MLflow run is created, listing the allowed names |
 | Exception during training | MLflow run marked `FAILED` with an `error` tag, `ModelTrainingError` raised |
 | Empty test set / missing run id | `ModelEvaluationError` |
 | MLflow server down | `MLflowConnectionError` after 3 quick retries (instead of ~1 min of retries + stack trace) |
@@ -363,7 +364,7 @@ All images are in [docs/screenshots/](docs/screenshots/).
 ## 12. Testing & CI
 
 ```bash
-pytest                       # 71 tests locally; the 4 DAG tests need Airflow (skipped here)
+pytest                       # 82 tests locally; the 4 DAG tests need Airflow (skipped here)
 pytest -m "not slow"         # skip the end-to-end test on real data
 pytest --cov=pipeline --cov=experiments   # coverage (86%)
 ruff check .                 # lint
@@ -374,7 +375,28 @@ Tests use a temporary SQLite MLflow store (no server needed) and synthetic data,
 starter tests on the real dataset. [CI](.github/workflows/ci.yml): lint → tests (coverage ≥ 80%) →
 Docker build → stack up → DAG check inside the Airflow image → end-to-end pipeline run in Docker.
 
-## 13. Troubleshooting
+## 13. Fixes to the starter code
+
+Problems found in the provided starter, and how this project fixes them:
+
+| Problem in the starter | Fix |
+|---|---|
+| `scikit-surprise==1.1.3` has no prebuilt wheel and needs a C compiler to install | `scikit-surprise==1.1.5`, which ships wheels ([requirements.txt](requirements.txt)) |
+| `apache-airflow==2.8.0` is pinned next to `sqlalchemy==2.0.23`, but Airflow 2.8 needs SQLAlchemy < 2.0 | Airflow runs only in its Docker image ([docker/airflow.Dockerfile](docker/airflow.Dockerfile)); the local requirements do not install it |
+| `Dataset.load_builtin()` asks "[Y/n]" on stdin, so it hangs or fails in Airflow, Docker and CI | MovieLens is downloaded once by [data_ingestion.py](pipeline/data_ingestion.py), with no prompt |
+| SVD / NMF were created without `random_state`, so two runs of the same config gave different RMSE | `random_state=42` is passed to every seeded algorithm (see [Reproducibility](#10-reproducibility)) |
+| `KNNBasic` / `KNNBaseline` accept `**kwargs` and silently ignore unknown hyperparameters; unknown `sim_options` / `bsl_options` keys are ignored too, so a typo trains a different model with no error | Hyperparameter names and option keys are checked against the model before the MLflow run starts (`validate_hyperparameters()` in [training.py](pipeline/training.py)) |
+| The training hint logs the pickle at the run root, but the registry registers `runs:/<id>/model` | The model is logged as an MLflow pyfunc model under `model/` (the pickle stays in `model_pkl/`) |
+| The experiment runner writes to `hyperparameter-tuning`, but its `compare_runs()` call reads the default experiment `movie-rating-prediction` | The experiment name is passed explicitly (`MLFLOW_TUNING_EXPERIMENT_NAME`) |
+| MLflow `--default-artifact-root /mlflow/mlruns` makes clients outside the container write artifacts to their own disk | `--artifacts-destination` + `--serve-artifacts`: artifacts are uploaded through the server |
+| Bind-mounting `./mlflow.db`: if the file does not exist yet, Docker creates a directory and SQLite fails | Named volumes `mlflow_db` and `mlflow_artifacts` |
+| The stock `apache/airflow:2.8.0` image has no `mlflow` or `scikit-surprise`, so every task fails on import | Custom Airflow image ([docker/airflow.Dockerfile](docker/airflow.Dockerfile)) |
+| `AIRFLOW__CORE__FERNET_KEY=your-fernet-key-here` is not a valid Fernet key | Read from `AIRFLOW_FERNET_KEY` in `.env` ([.env.example](.env.example)) |
+| `airflow db init`, `DummyOperator` and `schedule_interval` are deprecated in Airflow 2.8 | `airflow db migrate`, `EmptyOperator`, `schedule` |
+| Every DAG run uses the same `/tmp/airflow_ml_pipeline` folder, so two runs overwrite each other's files | One work folder per DAG run, plus `max_active_runs=1` |
+| `.gitignore` ignores `*.png` and `experiment_report.md`, which are deliverables | Those patterns removed; the report, charts and screenshots are committed |
+
+## 14. Troubleshooting
 
 | Problem | Fix |
 |---|---|
@@ -386,7 +408,7 @@ Docker build → stack up → DAG check inside the Airflow image → end-to-end 
 | Permission denied on `logs/` (Linux) | set `AIRFLOW_UID=$(id -u)` in `.env` |
 | Start from scratch | `docker compose down -v` then `docker compose up -d --build` |
 
-## 14. Team & work split
+## 15. Team & work split
 
 | Member | Responsibility |
 |---|---|

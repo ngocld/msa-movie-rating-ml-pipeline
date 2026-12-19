@@ -123,6 +123,11 @@ class TestExperiments:
         assert "cv_rmse_mean" in result["metrics"]
         assert result["metrics"]["train_time_sec"] is not None
         assert len(result["cv_rmse_folds"]) == 2
+        # Over-/underfitting diagnosis is computed and logged to the same run
+        m = result["metrics"]
+        assert m["generalization_gap"] == pytest.approx(m["rmse"] - m["train_rmse"])
+        logged = MlflowClient().get_run(result["run_id"]).data.metrics
+        assert logged["train_rmse"] == pytest.approx(m["train_rmse"])
 
     def test_generate_report(self, small_data, tmp_path):
         data, trainset, testset = small_data
@@ -139,6 +144,7 @@ class TestExperiments:
         assert "Total experiments: 3" in content
         assert "Failed: 1" in content
         assert "## Best Model" in content
+        assert "| Train RMSE | Gap |" in content
         assert (tmp_path / "figures" / "rmse_by_experiment.png").exists()
         assert (tmp_path / "figures" / "rmse_vs_cost.png").exists()
         assert len(json.loads((tmp_path / "report.json").read_text())) == 3

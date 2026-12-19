@@ -48,7 +48,11 @@ from pipeline.data_ingestion import (  # noqa: E402
     split_data,
     trainset_to_dataset,
 )
-from pipeline.evaluation import cross_validate_config, evaluate_model  # noqa: E402
+from pipeline.evaluation import (  # noqa: E402
+    cross_validate_config,
+    evaluate_model,
+    evaluate_train_fit,
+)
 from pipeline.exceptions import PipelineError  # noqa: E402
 from pipeline.preprocessing import clean_ratings  # noqa: E402
 from pipeline.registry import compare_runs, register_best_model  # noqa: E402
@@ -112,7 +116,9 @@ def run_single_experiment(
     2. Extracts model_type from config
     3. Trains the model using train_model()
     4. Evaluates the model on the hold-out test set using evaluate_model()
-    5. Optionally cross-validates the configuration (``cv_folds`` >= 2)
+    5. Logs the train RMSE and the generalization gap (test - train RMSE)
+       using evaluate_train_fit(), to diagnose over- / underfitting
+    6. Optionally cross-validates the configuration (``cv_folds`` >= 2)
 
     Args:
         trainset: Training data
@@ -159,6 +165,8 @@ def run_single_experiment(
     metrics = evaluate_model(model, testset, run_id)
     train_metrics = mlflow.MlflowClient().get_run(run_id).data.metrics
     metrics["train_time_sec"] = train_metrics.get("train_time_sec")
+    # Train RMSE and generalization gap: overfitting vs underfitting
+    metrics.update(evaluate_train_fit(model, trainset, metrics["rmse"], run_id))
     cv_rmse_folds: List[float] = []
     if cv_folds and cv_folds >= 2 and data is not None:
         cv_metrics = cross_validate_config(data, model_type, config_copy, cv_folds, run_id)
@@ -398,6 +406,7 @@ def generate_experiment_report(
     failed = [r for r in results if "metrics" not in r]
     ranked = sorted(successful, key=lambda r: r["metrics"]["rmse"])
     has_cv = any("cv_rmse_mean" in r["metrics"] for r in ranked)
+    has_fit = any("train_rmse" in r["metrics"] for r in ranked)
 
     report = ["# Experiment Results (auto-generated)",
               f"\nGenerated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}  ",
@@ -415,6 +424,9 @@ def generate_experiment_report(
         report.append("- Cross-validation: "
                       f"{len(ranked[0].get('cv_rmse_folds', []))}-fold on the training split "
                       "only (hold-out never used), same folds for every run")
+    if has_fit:
+        report.append("- Train RMSE: error on the training split itself; Gap = hold-out RMSE "
+                      "- train RMSE (large gap: overfitting, high train RMSE: underfitting)")
     report.append("")
 
     # Results table
@@ -424,6 +436,9 @@ def generate_experiment_report(
     if has_cv:
         header += " CV RMSE (mean ± std) |"
         sep += "---:|"
+    if has_fit:
+        header += " Train RMSE | Gap |"
+        sep += "---:|---:|"
     header += " Train time (s) | MLflow run |"
     sep += "---:|---|"
     report += [header, sep]
@@ -434,6 +449,9 @@ def generate_experiment_report(
         if has_cv:
             row += (f" {m['cv_rmse_mean']:.4f} ± {m['cv_rmse_std']:.4f} |"
                     if "cv_rmse_mean" in m else " - |")
+        if has_fit:
+            row += (f" {m['train_rmse']:.4f} | {m['generalization_gap']:+.4f} |"
+                    if "generalization_gap" in m else " - | - |")
         row += f" {m.get('train_time_sec', 0):.2f} | `{r['run_id'][:8]}` |"
         report.append(row)
     for r in failed:

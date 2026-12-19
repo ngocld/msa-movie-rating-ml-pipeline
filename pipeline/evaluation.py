@@ -6,6 +6,7 @@ This module handles:
 - Calculating evaluation metrics
 - Logging metrics to MLflow
 - Creating evaluation visualizations
+- Over-/underfitting diagnosis (train RMSE and generalization gap)
 - K-fold cross-validation of a configuration
 """
 
@@ -165,6 +166,54 @@ def calculate_additional_metrics(predictions: List) -> Dict[str, float]:
         "mean_error": float(np.mean(errors)),
         "n_predictions": len(predictions),
     }
+
+
+# =============================================================================
+# Over- / underfitting diagnosis
+# =============================================================================
+def evaluate_train_fit(
+    model: Any,
+    trainset: Any,
+    test_rmse: Optional[float] = None,
+    run_id: Optional[str] = None,
+) -> Dict[str, float]:
+    """
+    RMSE on the training data itself, to tell overfitting from underfitting.
+
+    - ``train_rmse`` much lower than the test RMSE (large
+      ``generalization_gap``) -> the model memorises the training ratings
+      (overfitting).
+    - ``train_rmse`` close to the test RMSE and both high -> the model is too
+      simple or not trained enough (underfitting).
+
+    Note: for neighbourhood models (KNN) the user's own rating is one of its
+    neighbours' ratings at training time, so their train RMSE is optimistic
+    by construction; compare gaps within one model family.
+
+    Args:
+        model: Trained Surprise model
+        trainset: The Surprise Trainset the model was fitted on
+        test_rmse: Hold-out RMSE of the same model (enables the gap)
+        run_id: If given, the metrics are logged to this MLflow run
+
+    Returns:
+        ``{"train_rmse": float}`` plus ``"generalization_gap"``
+        (test RMSE - train RMSE) when ``test_rmse`` is given
+
+    Raises:
+        ModelEvaluationError: Prediction on the training data failed
+    """
+    try:
+        predictions = model.test(trainset.build_testset())
+        metrics = {"train_rmse": float(accuracy.rmse(predictions, verbose=False))}
+    except Exception as e:
+        raise ModelEvaluationError(f"Prediction on the training set failed: {e}") from e
+    if test_rmse is not None:
+        metrics["generalization_gap"] = float(test_rmse) - metrics["train_rmse"]
+    if run_id:
+        with mlflow.start_run(run_id=run_id):
+            mlflow.log_metrics(metrics)
+    return metrics
 
 
 # =============================================================================
