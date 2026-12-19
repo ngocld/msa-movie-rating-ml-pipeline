@@ -78,7 +78,7 @@ Pipeline stages (section 2.1 of the lab) and where they live:
 | **Modular structure (10%)** | One module per stage (table above); shared code in [utils.py](pipeline/utils.py) / [exceptions.py](pipeline/exceptions.py); the CLI ([run_pipeline.py](pipeline/run_pipeline.py)), the experiment runner and the DAG reuse the same functions |
 | **Reproducible execution (10%)** | [Section 10](#10-reproducibility): seeds, deterministic split/folds, pinned versions, data hash + library versions logged, Docker images; tested by `test_training_is_reproducible` |
 | **Error handling (8%)** | [Section 11](#11-error-handling): typed exceptions per stage, validation gate, hyperparameter-name check, MLflow connection check, failed runs marked `FAILED`, Airflow retries / fail-fast |
-| **Code quality (7%)** | Type hints, docstrings, logging, `ruff` lint clean, **86 tests**, 86% coverage, GitHub Actions CI |
+| **Code quality (7%)** | Type hints, docstrings, logging, `ruff` lint clean, **89 tests**, 87% coverage, GitHub Actions CI |
 | **MLflow setup (8%)** | [docker-compose.yml](docker-compose.yml): tracking server + SQLite backend + artifact proxy; `setup_mlflow()` with connection check |
 | **Parameters logged (5%)** | model type, every hyperparameter (flattened), `random_state`, data hash, split settings, CV folds |
 | **Metrics logged (5%)** | rmse, mae, mse, mape, coverage, within_0_5, within_1, mean_error, train/predict time, cv_rmse/mae mean/std + per fold, train_rmse + generalization_gap (overfitting diagnosis) |
@@ -363,9 +363,9 @@ All images are in [docs/screenshots/](docs/screenshots/).
 ## 12. Testing & CI
 
 ```bash
-pytest                       # 82 tests locally; the 4 DAG tests need Airflow (skipped here)
+pytest                       # 85 tests locally; the 4 DAG tests need Airflow (skipped here)
 pytest -m "not slow"         # skip the end-to-end test on real data
-pytest --cov=pipeline --cov=experiments   # coverage (86%)
+pytest --cov=pipeline --cov=experiments   # coverage (87%)
 ruff check .                 # lint
 docker compose exec airflow-scheduler python /opt/airflow/scripts/check_dag.py   # DAG check
 ```

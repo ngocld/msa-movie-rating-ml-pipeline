@@ -1,8 +1,13 @@
 """Tests for data ingestion, validation and preprocessing (synthetic data)."""
 
+import ssl
+import urllib.error
+from unittest.mock import MagicMock
+
 import pandas as pd
 import pytest
 
+from pipeline import data_ingestion
 from pipeline.data_ingestion import (
     build_dataset,
     find_new_data_files,
@@ -57,6 +62,44 @@ class TestIngestion:
     def test_missing_file_without_download_raises(self, tmp_path):
         with pytest.raises(DataIngestionError, match="not found"):
             load_ratings(tmp_path / "missing.data", new_data_dir=None, allow_download=False)
+
+    @staticmethod
+    def _fake_urlopen(outcomes, calls):
+        """urlopen stub: one outcome per call (an exception to raise or bytes to return)."""
+        def fake(url, timeout, context):
+            calls.append(context)
+            outcome = outcomes[len(calls) - 1]
+            if isinstance(outcome, Exception):
+                raise outcome
+            response = MagicMock()
+            response.__enter__.return_value.read.return_value = outcome
+            return response
+        return fake
+
+    def test_download_falls_back_to_certifi_on_certificate_error(self, monkeypatch):
+        cert_error = urllib.error.URLError(ssl.SSLCertVerificationError("unable to get issuer"))
+        calls = []
+        monkeypatch.setattr(data_ingestion.urllib.request, "urlopen",
+                            self._fake_urlopen([cert_error, b"zip-bytes"], calls))
+
+        assert data_ingestion._download("https://example.org/x.zip") == b"zip-bytes"
+        assert len(calls) == 2  # system store first, then certifi
+        assert all(c.verify_mode == ssl.CERT_REQUIRED for c in calls)  # never disabled
+
+    def test_download_does_not_retry_other_network_errors(self, monkeypatch):
+        calls = []
+        monkeypatch.setattr(data_ingestion.urllib.request, "urlopen",
+                            self._fake_urlopen([urllib.error.URLError("timed out")], calls))
+        with pytest.raises(urllib.error.URLError, match="timed out"):
+            data_ingestion._download("https://example.org/x.zip")
+        assert len(calls) == 1
+
+    def test_download_error_when_no_store_trusts_the_server(self, monkeypatch, tmp_path):
+        cert_error = urllib.error.URLError(ssl.SSLCertVerificationError("untrusted"))
+        monkeypatch.setattr(data_ingestion.urllib.request, "urlopen",
+                            self._fake_urlopen([cert_error, cert_error], []))
+        with pytest.raises(DataIngestionError, match="Could not download"):
+            data_ingestion.download_dataset(tmp_path, url="https://example.org/x.zip")
 
     def test_split_is_reproducible(self, ratings_df):
         data = build_dataset(ratings_df)

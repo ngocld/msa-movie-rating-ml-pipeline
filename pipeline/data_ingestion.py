@@ -19,6 +19,8 @@ Changes compared to the starter:
 
 import io
 import logging
+import ssl
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -53,6 +55,53 @@ NEW_DATA_PATTERNS = ("*.csv", "*.tsv", "*.data")
 # =============================================================================
 # Raw data
 # =============================================================================
+def _ssl_contexts() -> List[Tuple[str, ssl.SSLContext]]:
+    """
+    Certificate stores to try for HTTPS downloads, in order.
+
+    1. The system store (Python's default).
+    2. Mozilla's CA bundle from ``certifi`` (installed with mlflow/requests).
+
+    Some machines do not trust the certificate chain of files.grouplens.org
+    with their system store (seen on the GitHub Actions Ubuntu runner and on
+    Windows: "unable to get local issuer certificate"), while certifi's
+    up-to-date bundle does. Certificate verification is never disabled.
+    """
+    contexts = [("system", ssl.create_default_context())]
+    try:
+        import certifi
+
+        contexts.append(("certifi", ssl.create_default_context(cafile=certifi.where())))
+    except ImportError:  # pragma: no cover - certifi comes with mlflow
+        pass
+    return contexts
+
+
+def _download(url: str, timeout: float = 60) -> bytes:
+    """
+    Download ``url`` and return its content.
+
+    Tries each certificate store of :func:`_ssl_contexts` in turn, but only
+    moves on after a certificate verification error; any other network error
+    is raised immediately.
+
+    Raises:
+        urllib.error.URLError: Network error, or no store trusts the server
+    """
+    last_error: Optional[Exception] = None
+    for name, context in _ssl_contexts():
+        try:
+            with urllib.request.urlopen(url, timeout=timeout, context=context) as response:
+                return response.read()
+        except urllib.error.URLError as e:
+            if not isinstance(e.reason, ssl.SSLCertVerificationError):
+                raise
+            logger.warning("Certificate not trusted with the %s store (%s); trying the next one",
+                           name, e.reason)
+            last_error = e
+    raise last_error
+
+
 def download_dataset(dest_dir: Path = DATA_DIR, url: str = DATASET_URL) -> Path:
     """
     Download and extract MovieLens 100K into ``dest_dir``.
@@ -65,19 +114,11 @@ def download_dataset(dest_dir: Path = DATA_DIR, url: str = DATASET_URL) -> Path:
         Path of the extracted ``u.data`` file
 
     Raises:
-        DataIngestionError: Network error or invalid archive
+        DataIngestionError: Network error, untrusted certificate or invalid archive
     """
-    try:  # Corporate networks with TLS inspection: trust the OS certificate store
-        import truststore
-
-        truststore.inject_into_ssl()
-    except ImportError:
-        pass
-
     logger.info("Downloading dataset from %s", url)
     try:
-        with urllib.request.urlopen(url, timeout=60) as response:
-            payload = response.read()
+        payload = _download(url)
         with zipfile.ZipFile(io.BytesIO(payload)) as archive:
             archive.extractall(dest_dir)
     except (OSError, zipfile.BadZipFile) as e:
