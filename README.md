@@ -304,7 +304,8 @@ model is retrained, evaluated and promoted only if it passes the quality gate.
 | DAG run | What it shows | Result |
 |---|---|---|
 | `scheduled__2026-12-06` | weekly scheduled run with the production config | RMSE 0.9126 ≤ Production → `register_model` → **v2 Production**, v1 Archived |
-| `manual__2026-12-15T16:45:37` | manual retraining with default params | RMSE 0.9126 ≤ Production → **v3 Production / `champion`**, v2 Archived |
+| `manual__2026-12-15T16:45:37` | manual retraining with default params | RMSE 0.9126 ≤ Production → v3 Production / `champion`, v2 Archived |
+| `manual__latest_code_2026-12-19` | retraining with the current code (all 9 tasks) | RMSE 0.9126 ≤ Production → **v4 Production / `champion`**, v3 Archived |
 | `manual__knn_user_cosine_demo` | Trigger w/ config: user-based KNN | RMSE 1.0194 ≥ threshold 1.0 → `skip_registration` |
 | `manual__new_data_week_01` | 300 new ratings in `data/new_ratings/` | 100,300 rows, new `data_hash`; RMSE 0.9132 > 0.9126 → not promoted |
 | `manual__bad_data_demo` | CSV with a missing rating and a rating of 9 | `validate_data` **failed immediately** (no retry); downstream `upstream_failed`, no model trained |
@@ -321,12 +322,12 @@ All images are in [docs/screenshots/](docs/screenshots/).
 | 01 | [Runs sorted by RMSE, with RMSE / train RMSE / gap / CV columns](docs/screenshots/01_mlflow_runs_sorted_by_rmse.png) | 10 | [DAG list](docs/screenshots/10_airflow_dags_list.png) |
 | 02 | [Compare top-5 runs (params / metrics / tags)](docs/screenshots/02_mlflow_compare_top5_runs.png) | 11 | [Grid view: 4 runs, success and failed](docs/screenshots/11_airflow_grid_runs.png) |
 | 03 | [Parallel coordinates: SVD hyperparameters vs RMSE](docs/screenshots/03_mlflow_svd_params_vs_rmse.png) | 12 | [Graph: run that registered the model](docs/screenshots/12_airflow_graph_register.png) |
-| 04 | [Chart view (metrics across runs)](docs/screenshots/04_mlflow_chart_view.png) | 13 | [Graph: skip_registration branch](docs/screenshots/13_airflow_graph_skip_registration.png) |
+| 04 | [Chart view: RMSE bar chart across runs](docs/screenshots/04_mlflow_chart_view.png) | 13 | [Graph: skip_registration branch](docs/screenshots/13_airflow_graph_skip_registration.png) |
 | 05 | [Best run details: all 19 metrics incl. train_rmse](docs/screenshots/05_mlflow_best_run_details.png) | 14 | [Graph: data validation failure](docs/screenshots/14_airflow_graph_validation_failed.png) |
 | 06 | [Run artifacts (model, model_pkl, plots …)](docs/screenshots/06_mlflow_run_artifacts.png) | 15 | [DAG details / run summary](docs/screenshots/15_airflow_dag_details.png) |
-| 07 | [Model Registry: v3 Production, v1-v2 Archived](docs/screenshots/07_mlflow_model_registry.png) | 16 | [Trigger with config (Params)](docs/screenshots/16_airflow_trigger_with_config.png) |
-| 08 | [Model version 3 (tags, schema, source run)](docs/screenshots/08_mlflow_model_version_production.png) | | |
-| 09 | [Runs logged by Airflow (`movie-rating-prediction`)](docs/screenshots/09_mlflow_airflow_triggered_runs.png) | | |
+| 07 | [Model Registry: v4 Production, v1-v3 Archived](docs/screenshots/07_mlflow_model_registry.png) | 16 | [Trigger with config (Params)](docs/screenshots/16_airflow_trigger_with_config.png) |
+| 08 | [Model version 4 (tags, schema, source run)](docs/screenshots/08_mlflow_model_version_production.png) | | |
+| 09 | [Runs logged by Airflow, newest first (`movie-rating-prediction`)](docs/screenshots/09_mlflow_airflow_triggered_runs.png) | | |
 
 ![MLflow runs sorted by RMSE](docs/screenshots/01_mlflow_runs_sorted_by_rmse.png)
 ![Airflow graph of a successful run](docs/screenshots/12_airflow_graph_register.png)

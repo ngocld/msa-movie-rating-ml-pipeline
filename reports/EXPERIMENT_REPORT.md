@@ -223,7 +223,8 @@ How it was put in production:
    - a user-based KNN config (RMSE 1.0194 ≥ 1.0) took the `skip_registration` branch
    - a run with an extra week of new ratings (RMSE 0.9132 > 0.9126) was also not promoted
 5. A run with corrupt new data (a missing rating and a rating of 9) **failed at `validate_data`** with no retry, and no model was trained.
-6. A later manual retraining run (`manual__2026-12-15`) reproduced 0.9126 again and was promoted as **v3 → Production / `champion`**, with v2 archived. The screenshots were taken at this point.
+6. A later manual retraining run (`manual__2026-12-15`) reproduced 0.9126 again and was promoted as **v3 → Production / `champion`**, with v2 archived.
+7. A final run with the current code (`manual__latest_code_2026-12-19`) reproduced 0.9126 once more and was promoted as **v4 → Production / `champion`**, with v3 archived. The MLflow screenshots were taken at this point.
 
 Screenshots of all of the above are in [../docs/screenshots/](../docs/screenshots/).
 
