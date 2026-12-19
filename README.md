@@ -31,9 +31,8 @@ Airflow DAG ([dags/ml_training_dag.py](dags/ml_training_dag.py)) ·
 10. [Reproducibility](#10-reproducibility)
 11. [Error handling](#11-error-handling)
 12. [Testing & CI](#12-testing--ci)
-13. [Fixes to the starter code](#13-fixes-to-the-starter-code)
-14. [Troubleshooting](#14-troubleshooting)
-15. [Team & work split](#15-team--work-split)
+13. [Troubleshooting](#13-troubleshooting)
+14. [Team & work split](#14-team--work-split)
 
 ---
 
@@ -78,7 +77,7 @@ Pipeline stages (section 2.1 of the lab) and where they live:
 |---|---|
 | **Modular structure (10%)** | One module per stage (table above); shared code in [utils.py](pipeline/utils.py) / [exceptions.py](pipeline/exceptions.py); the CLI ([run_pipeline.py](pipeline/run_pipeline.py)), the experiment runner and the DAG reuse the same functions |
 | **Reproducible execution (10%)** | [Section 10](#10-reproducibility): seeds, deterministic split/folds, pinned versions, data hash + library versions logged, Docker images; tested by `test_training_is_reproducible` |
-| **Error handling (8%)** | [Section 11](#11-error-handling): typed exceptions per stage, validation gate, hyperparameter-name check, MLflow connection check, failed runs marked `FAILED`, Airflow retries / fail-fast; [Section 13](#13-fixes-to-the-starter-code): problems found in the starter and their fixes |
+| **Error handling (8%)** | [Section 11](#11-error-handling): typed exceptions per stage, validation gate, hyperparameter-name check, MLflow connection check, failed runs marked `FAILED`, Airflow retries / fail-fast |
 | **Code quality (7%)** | Type hints, docstrings, logging, `ruff` lint clean, **86 tests**, 86% coverage, GitHub Actions CI |
 | **MLflow setup (8%)** | [docker-compose.yml](docker-compose.yml): tracking server + SQLite backend + artifact proxy; `setup_mlflow()` with connection check |
 | **Parameters logged (5%)** | model type, every hyperparameter (flattened), `random_state`, data hash, split settings, CV folds |
@@ -319,11 +318,11 @@ All images are in [docs/screenshots/](docs/screenshots/).
 
 | # | MLflow | # | Airflow |
 |---|---|---|---|
-| 01 | [Runs sorted by RMSE, with params/metrics columns](docs/screenshots/01_mlflow_runs_sorted_by_rmse.png) | 10 | [DAG list](docs/screenshots/10_airflow_dags_list.png) |
+| 01 | [Runs sorted by RMSE, with RMSE / train RMSE / gap / CV columns](docs/screenshots/01_mlflow_runs_sorted_by_rmse.png) | 10 | [DAG list](docs/screenshots/10_airflow_dags_list.png) |
 | 02 | [Compare top-5 runs (params / metrics / tags)](docs/screenshots/02_mlflow_compare_top5_runs.png) | 11 | [Grid view: 4 runs, success and failed](docs/screenshots/11_airflow_grid_runs.png) |
 | 03 | [Parallel coordinates: SVD hyperparameters vs RMSE](docs/screenshots/03_mlflow_svd_params_vs_rmse.png) | 12 | [Graph: run that registered the model](docs/screenshots/12_airflow_graph_register.png) |
 | 04 | [Chart view (metrics across runs)](docs/screenshots/04_mlflow_chart_view.png) | 13 | [Graph: skip_registration branch](docs/screenshots/13_airflow_graph_skip_registration.png) |
-| 05 | [Best run details](docs/screenshots/05_mlflow_best_run_details.png) | 14 | [Graph: data validation failure](docs/screenshots/14_airflow_graph_validation_failed.png) |
+| 05 | [Best run details: all 19 metrics incl. train_rmse](docs/screenshots/05_mlflow_best_run_details.png) | 14 | [Graph: data validation failure](docs/screenshots/14_airflow_graph_validation_failed.png) |
 | 06 | [Run artifacts (model, model_pkl, plots …)](docs/screenshots/06_mlflow_run_artifacts.png) | 15 | [DAG details / run summary](docs/screenshots/15_airflow_dag_details.png) |
 | 07 | [Model Registry: v3 Production, v1-v2 Archived](docs/screenshots/07_mlflow_model_registry.png) | 16 | [Trigger with config (Params)](docs/screenshots/16_airflow_trigger_with_config.png) |
 | 08 | [Model version 3 (tags, schema, source run)](docs/screenshots/08_mlflow_model_version_production.png) | | |
@@ -375,28 +374,7 @@ Tests use a temporary SQLite MLflow store (no server needed) and synthetic data,
 starter tests on the real dataset. [CI](.github/workflows/ci.yml): lint → tests (coverage ≥ 80%) →
 Docker build → stack up → DAG check inside the Airflow image → end-to-end pipeline run in Docker.
 
-## 13. Fixes to the starter code
-
-Problems found in the provided starter, and how this project fixes them:
-
-| Problem in the starter | Fix |
-|---|---|
-| `scikit-surprise==1.1.3` has no prebuilt wheel and needs a C compiler to install | `scikit-surprise==1.1.5`, which ships wheels ([requirements.txt](requirements.txt)) |
-| `apache-airflow==2.8.0` is pinned next to `sqlalchemy==2.0.23`, but Airflow 2.8 needs SQLAlchemy < 2.0 | Airflow runs only in its Docker image ([docker/airflow.Dockerfile](docker/airflow.Dockerfile)); the local requirements do not install it |
-| `Dataset.load_builtin()` asks "[Y/n]" on stdin, so it hangs or fails in Airflow, Docker and CI | MovieLens is downloaded once by [data_ingestion.py](pipeline/data_ingestion.py), with no prompt |
-| SVD / NMF were created without `random_state`, so two runs of the same config gave different RMSE | `random_state=42` is passed to every seeded algorithm (see [Reproducibility](#10-reproducibility)) |
-| `KNNBasic` / `KNNBaseline` accept `**kwargs` and silently ignore unknown hyperparameters; unknown `sim_options` / `bsl_options` keys are ignored too, so a typo trains a different model with no error | Hyperparameter names and option keys are checked against the model before the MLflow run starts (`validate_hyperparameters()` in [training.py](pipeline/training.py)) |
-| The training hint logs the pickle at the run root, but the registry registers `runs:/<id>/model` | The model is logged as an MLflow pyfunc model under `model/` (the pickle stays in `model_pkl/`) |
-| The experiment runner writes to `hyperparameter-tuning`, but its `compare_runs()` call reads the default experiment `movie-rating-prediction` | The experiment name is passed explicitly (`MLFLOW_TUNING_EXPERIMENT_NAME`) |
-| MLflow `--default-artifact-root /mlflow/mlruns` makes clients outside the container write artifacts to their own disk | `--artifacts-destination` + `--serve-artifacts`: artifacts are uploaded through the server |
-| Bind-mounting `./mlflow.db`: if the file does not exist yet, Docker creates a directory and SQLite fails | Named volumes `mlflow_db` and `mlflow_artifacts` |
-| The stock `apache/airflow:2.8.0` image has no `mlflow` or `scikit-surprise`, so every task fails on import | Custom Airflow image ([docker/airflow.Dockerfile](docker/airflow.Dockerfile)) |
-| `AIRFLOW__CORE__FERNET_KEY=your-fernet-key-here` is not a valid Fernet key | Read from `AIRFLOW_FERNET_KEY` in `.env` ([.env.example](.env.example)) |
-| `airflow db init`, `DummyOperator` and `schedule_interval` are deprecated in Airflow 2.8 | `airflow db migrate`, `EmptyOperator`, `schedule` |
-| Every DAG run uses the same `/tmp/airflow_ml_pipeline` folder, so two runs overwrite each other's files | One work folder per DAG run, plus `max_active_runs=1` |
-| `.gitignore` ignores `*.png` and `experiment_report.md`, which are deliverables | Those patterns removed; the report, charts and screenshots are committed |
-
-## 14. Troubleshooting
+## 13. Troubleshooting
 
 | Problem | Fix |
 |---|---|
@@ -408,13 +386,13 @@ Problems found in the provided starter, and how this project fixes them:
 | Permission denied on `logs/` (Linux) | set `AIRFLOW_UID=$(id -u)` in `.env` |
 | Start from scratch | `docker compose down -v` then `docker compose up -d --build` |
 
-## 15. Team & work split
+## 14. Team & work split
 
-| Member | Responsibility |
-|---|---|
-| Member 1 | Pipeline modules (ingestion, validation, preprocessing), reproducibility, tests |
-| Member 2 | MLflow tracking (training / evaluation logging), Model Registry, experiments |
-| Member 3 | Airflow DAG, Docker Compose, CI |
-| Member 4 | Experiment report analysis, README, screenshots |
+**Nhóm 2 – MSA37**
 
-*(Replace with the real names of the team members.)*
+| # | Member | Responsibility |
+|:---:|---|---|
+| 1 | Lê Dũng Ngọc | Pipeline modules (ingestion, validation, preprocessing), reproducibility, tests |
+| 2 | Trương Nguyễn Thắng Lợi | MLflow tracking (training / evaluation logging), Model Registry, experiments |
+| 3 | Nguyễn Minh Trường | Airflow DAG, Docker Compose, CI |
+| 4 | Hớn Vĩ Dân | Experiment report analysis, README, screenshots |
